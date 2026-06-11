@@ -1,0 +1,158 @@
+name: CI/CD Deployment Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY_FRONTEND: ai-interview-frontend
+  ECR_REPOSITORY_BACKEND: ai-interview-backend
+  ECS_CLUSTER: ai-interview-cluster
+  ECS_SERVICE_FRONTEND: ai-interview-frontend
+  ECS_SERVICE_BACKEND: ai-interview-backend
+
+jobs:
+  # 1. Continuous Integration (Lint, Test, Validate)
+  validate-and-test:
+    name: Validate and Test Code & Infrastructure
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Validate Terraform Configurations
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+
+      - name: Terraform Init
+        run: |
+          cd terraform
+          terraform init -backend=false
+
+      - name: Terraform Format Check
+        run: |
+          cd terraform
+          terraform fmt -check
+
+      - name: Terraform Validate
+        run: |
+          cd terraform
+          terraform validate
+
+      # Frontend Linting
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Frontend Dependencies
+        run: |
+          cd frontend
+          npm ci
+
+      - name: Frontend ESLint Check
+        run: |
+          cd frontend
+          npm run lint --if-present
+
+  # 2. Continuous Delivery (Build, Push & Deploy to AWS ECS)
+  build-and-deploy:
+    name: Build Docker Images and Deploy
+    needs: validate-and-test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Build & Push Backend
+      - name: Build, tag, and push Backend Image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/${{ env.ECR_REPOSITORY_BACKEND }}:$IMAGE_TAG -t $ECR_REGISTRY/${{ env.ECR_REPOSITORY_BACKEND }}:latest ./backend
+          docker push $ECR_REGISTRY/${{ env.ECR_REPOSITORY_BACKEND }} --all-tags
+
+      # Setup Node and Compile Frontend Assets
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build Frontend Assets
+        run: |
+          cd frontend
+          npm ci
+          npm run build --if-present
+
+      # Build & Push Frontend
+      - name: Build, tag, and push Frontend Image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/${{ env.ECR_REPOSITORY_FRONTEND }}:$IMAGE_TAG -t $ECR_REGISTRY/${{ env.ECR_REPOSITORY_FRONTEND }}:latest ./frontend
+          docker push $ECR_REGISTRY/${{ env.ECR_REPOSITORY_FRONTEND }} --all-tags
+
+      # Deploy Backend to AWS ECS Fargate
+      - name: Download Active Backend Task Definition
+        run: |
+          aws ecs describe-task-definition --task-definition ${{ env.ECS_SERVICE_BACKEND }} --query taskDefinition > task-def-backend.json
+
+      - name: Fill in the new Backend image ID in the ECS task definition
+        id: render-backend-task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-def-backend.json
+          container-name: backend
+          image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY_BACKEND }}:${{ github.sha }}
+
+      - name: Deploy Backend ECS task definition
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-backend-task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE_BACKEND }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      # Deploy Frontend to AWS ECS Fargate
+      - name: Download Active Frontend Task Definition
+        run: |
+          aws ecs describe-task-definition --task-definition ${{ env.ECS_SERVICE_FRONTEND }} --query taskDefinition > task-def-frontend.json
+
+      - name: Fill in the new Frontend image ID in the ECS task definition
+        id: render-frontend-task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-def-frontend.json
+          container-name: frontend
+          image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY_FRONTEND }}:${{ github.sha }}
+
+      - name: Deploy Frontend ECS task definition
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-frontend-task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE_FRONTEND }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
